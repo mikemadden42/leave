@@ -1,0 +1,306 @@
+/*
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Copyright (c) 1980, 1988, 1993
+ *	The Regents of the University of California.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. Neither the name of the University nor the names of its contributors
+ *    may be used to endorse or promote products derived from this software
+ *    without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+
+//! leave [[+]hhmm]
+//!
+//! Reminds you when you have to leave.
+//! Leave prompts for input and goes away if you hit return.
+//! It nags you like a mother hen.
+//!
+//! Rust port of the FreeBSD/macOS `leave(1)`.
+
+use std::ffi::CStr;
+use std::io::{self, BufRead, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::process::exit;
+use std::thread::sleep;
+use std::time::Duration;
+
+const MINUTE: u32 = 60;
+const HOUR: u32 = 60 * MINUTE;
+const FIVE_MINUTES: u32 = 5 * MINUTE;
+
+/// `date(1)` format. `%+` is a BSD extension, so spell it out elsewhere.
+#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+const DATE_FORMAT: &CStr = c"%+";
+#[cfg(not(any(target_vendor = "apple", target_os = "freebsd")))]
+const DATE_FORMAT: &CStr = c"%a %b %e %H:%M:%S %Z %Y";
+
+/// When to leave, as given by the user.
+#[derive(Debug, PartialEq, Eq)]
+enum LeaveTime {
+    /// `+hhmm`: this many seconds from now.
+    In(u32),
+    /// `hhmm`: the next time a 12-hour clock shows this time.
+    At { hour: u32, minute: u32 },
+}
+
+impl LeaveTime {
+    /// Parses `[+]hhmm`, returning `None` if it is malformed.
+    ///
+    /// As in the C version, the last two digits are the minutes, any digits
+    /// before them are the hours, and no digits at all means `0000`.
+    fn parse(input: &[u8]) -> Option<Self> {
+        let (relative, digits) = match input.strip_prefix(b"+") {
+            Some(rest) => (true, rest),
+            None => (false, input),
+        };
+
+        let mut hhmm: u32 = 0;
+        for &c in digits {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            hhmm = hhmm.checked_mul(10)?.checked_add(u32::from(c - b'0'))?;
+        }
+        let (hour, minute) = (hhmm / 100, hhmm % 100);
+
+        if minute > 59 {
+            None
+        } else if relative {
+            let secs = hour.checked_mul(HOUR)?.checked_add(minute * MINUTE)?;
+            Some(Self::In(secs))
+        } else if hour > 23 {
+            None
+        } else {
+            Some(Self::At { hour, minute })
+        }
+    }
+
+    /// Seconds to wait, given the current local time of day.
+    fn seconds_from(&self, now_hour: u32, now_minute: u32, now_second: u32) -> u32 {
+        match *self {
+            Self::In(secs) => secs,
+            Self::At { hour, minute } => {
+                // Work on a 12-hour clock (0:00...11:59).
+                let now = now_hour % 12 * HOUR + now_minute * MINUTE;
+                let mut target = hour % 12 * HOUR + minute * MINUTE;
+                if target <= now {
+                    // Leave time is in the past, so use the next 12 hours.
+                    target += 12 * HOUR;
+                }
+                // Dropping the current seconds lands us on the minute.
+                target - now - now_second
+            }
+        }
+    }
+}
+
+fn usage() -> ! {
+    eprintln!("usage: leave [[+]hhmm]");
+    exit(1);
+}
+
+fn now() -> libc::time_t {
+    // SAFETY: time() accepts a null pointer.
+    unsafe { libc::time(std::ptr::null_mut()) }
+}
+
+fn local_time(time: libc::time_t) -> io::Result<libc::tm> {
+    // SAFETY: `time` is valid for the call. The static buffer localtime()
+    // returns is copied at once, and this program is single-threaded.
+    unsafe { libc::localtime(&time).as_ref().copied() }.ok_or_else(io::Error::last_os_error)
+}
+
+fn format_time(time: libc::time_t) -> io::Result<Vec<u8>> {
+    let tm = local_time(time)?;
+    let mut buf = [0u8; 80];
+    // SAFETY: the pointer and length describe `buf`, the format is
+    // NUL-terminated, and `tm` came from localtime().
+    let len = unsafe {
+        libc::strftime(
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            DATE_FORMAT.as_ptr(),
+            &tm,
+        )
+    };
+    Ok(buf[..len].to_vec())
+}
+
+/// Prompts for a time. `None` means the user just hit return (or EOF).
+fn prompt() -> io::Result<Option<Vec<u8>>> {
+    let mut stdout = io::stdout();
+    stdout.write_all(b"When do you have to leave? ")?;
+    stdout.flush()?;
+
+    let mut line = Vec::new();
+    io::stdin().lock().read_until(b'\n', &mut line)?;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    Ok((!line.is_empty()).then_some(line))
+}
+
+/// Forks: the parent reports the alarm and returns, the child does the nagging.
+fn set_alarm(secs: u32) -> io::Result<()> {
+    // SAFETY: the process is single-threaded, so the child may carry on
+    // running arbitrary code.
+    match unsafe { libc::fork() } {
+        -1 => Err(io::Error::last_os_error()),
+        0 => {
+            // An error means we've lost the terminal, so just go away.
+            let _ = nag(secs);
+            exit(0);
+        }
+        pid => {
+            let mut message = b"Alarm set for ".to_vec();
+            message.extend(format_time(now() + libc::time_t::from(secs))?);
+            message.extend(format!(". (pid {pid})\n").bytes());
+            io::stdout().write_all(&message)
+        }
+    }
+}
+
+fn nag(mut secs: u32) -> io::Result<()> {
+    let wait = |secs: u32| sleep(Duration::from_secs(secs.into()));
+    let mut stdout = io::stdout();
+
+    wait(2); // let parent print set message
+    if secs >= 2 {
+        secs -= 2;
+    }
+
+    if secs >= FIVE_MINUTES {
+        wait(secs - FIVE_MINUTES);
+        stdout.write_all(b"\x07\x07You have to leave in 5 minutes.\n")?;
+        secs = FIVE_MINUTES;
+    }
+
+    if secs >= MINUTE {
+        wait(secs - MINUTE);
+        stdout.write_all(b"\x07\x07Just one more minute!\n")?;
+    }
+
+    for _ in 0..10 {
+        wait(MINUTE);
+        stdout.write_all(b"\x07\x07Time to leave!\n")?;
+    }
+
+    stdout.write_all(b"\x07\x07That was the last time I'll tell you.  Bye.\n")
+}
+
+fn run() -> io::Result<()> {
+    // SAFETY: called before anything else, with a NUL-terminated string.
+    if unsafe { libc::setlocale(libc::LC_TIME, c"".as_ptr()) }.is_null() {
+        eprintln!("leave: setlocale: {}", io::Error::last_os_error());
+    }
+
+    let mut args = std::env::args_os().skip(1);
+    let input = match (args.next(), args.next()) {
+        (None, _) => match prompt()? {
+            Some(line) => line,
+            None => return Ok(()),
+        },
+        (Some(arg), None) => arg.as_bytes().to_vec(),
+        (Some(_), Some(_)) => usage(),
+    };
+    let Some(leave_time) = LeaveTime::parse(&input) else {
+        usage()
+    };
+
+    let tm = local_time(now())?;
+    // A leap second (tm_sec == 60) counts as :59 so the wait can't underflow.
+    let secs = leave_time.seconds_from(
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
+        tm.tm_sec.min(59) as u32,
+    );
+    set_alarm(secs)
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("leave: {err}");
+        exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(hour: u32, minute: u32) -> LeaveTime {
+        LeaveTime::At { hour, minute }
+    }
+
+    #[test]
+    fn parses_absolute_times() {
+        assert_eq!(LeaveTime::parse(b"1730"), Some(at(17, 30)));
+        assert_eq!(LeaveTime::parse(b"930"), Some(at(9, 30)));
+        assert_eq!(LeaveTime::parse(b"5"), Some(at(0, 5)));
+        assert_eq!(LeaveTime::parse(b""), Some(at(0, 0)));
+    }
+
+    #[test]
+    fn parses_relative_times() {
+        assert_eq!(LeaveTime::parse(b"+0130"), Some(LeaveTime::In(5400)));
+        assert_eq!(LeaveTime::parse(b"+4800"), Some(LeaveTime::In(48 * HOUR)));
+        assert_eq!(LeaveTime::parse(b"+"), Some(LeaveTime::In(0)));
+    }
+
+    #[test]
+    fn rejects_bad_times() {
+        for bad in [
+            "2400",
+            "1260",
+            "+0060",
+            "12:30",
+            "-5",
+            "++5",
+            " 5",
+            "abc",
+            "99999999999",
+            "+400000000",
+        ] {
+            assert_eq!(LeaveTime::parse(bad.as_bytes()), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn waits_until_next_match_on_12_hour_clock() {
+        assert_eq!(at(17, 30).seconds_from(17, 0, 0), 30 * MINUTE);
+        assert_eq!(at(5, 30).seconds_from(17, 0, 0), 30 * MINUTE);
+        assert_eq!(at(17, 30).seconds_from(5, 0, 0), 30 * MINUTE);
+        // Across noon and midnight.
+        assert_eq!(at(1, 15).seconds_from(11, 45, 0), 90 * MINUTE);
+        assert_eq!(at(0, 0).seconds_from(23, 59, 0), MINUTE);
+        // The current minute counts as past.
+        assert_eq!(at(9, 0).seconds_from(9, 0, 0), 12 * HOUR);
+        // Current seconds are dropped.
+        assert_eq!(at(9, 1).seconds_from(9, 0, 59), 1);
+    }
+
+    #[test]
+    fn relative_wait_ignores_the_clock() {
+        assert_eq!(LeaveTime::In(600).seconds_from(13, 37, 42), 600);
+    }
+}

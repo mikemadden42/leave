@@ -1,0 +1,9 @@
+[package]
+name = "leave"
+version = "0.1.0"
+edition = "2024"
+description = "Remind you when you have to leave"
+license = "BSD-3-Clause"
+
+[dependencies]
+libc = "0.2"
