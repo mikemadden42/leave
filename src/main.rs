@@ -38,7 +38,7 @@
 //! Rust port of the FreeBSD/macOS `leave(1)`.
 
 use std::ffi::CStr;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::process::exit;
@@ -96,21 +96,11 @@ impl LeaveTime {
         }
     }
 
-    /// Seconds to wait, given the current local time of day.
-    fn seconds_from(&self, now_hour: u32, now_minute: u32, now_second: u32) -> u32 {
+    /// Resolve the alarm to an epoch timestamp and a delay from the same sample.
+    fn resolve(&self, now: libc::time_t) -> io::Result<(libc::time_t, u32)> {
         match *self {
-            Self::In(secs) => secs,
-            Self::At { hour, minute } => {
-                // Work on a 12-hour clock (0:00...11:59).
-                let now = now_hour % 12 * HOUR + now_minute * MINUTE;
-                let mut target = hour % 12 * HOUR + minute * MINUTE;
-                if target <= now {
-                    // Leave time is in the past, so use the next 12 hours.
-                    target += 12 * HOUR;
-                }
-                // Dropping the current seconds lands us on the minute.
-                target - now - now_second
-            }
+            Self::In(secs) => Ok((add_seconds(now, secs)?, secs)),
+            Self::At { hour, minute } => next_local_match(now, hour, minute, local_time),
         }
     }
 }
@@ -129,6 +119,50 @@ fn local_time(time: libc::time_t) -> io::Result<libc::tm> {
     // SAFETY: `time` is valid for the call. The static buffer localtime()
     // returns is copied at once, and this program is single-threaded.
     unsafe { libc::localtime(&time).as_ref().copied() }.ok_or_else(io::Error::last_os_error)
+}
+
+fn add_seconds(time: libc::time_t, secs: u32) -> io::Result<libc::time_t> {
+    // time_t may have only 32 bits.
+    #[allow(clippy::unnecessary_fallible_conversions)]
+    libc::time_t::try_from(secs)
+        .ok()
+        .and_then(|secs| time.checked_add(secs))
+        .ok_or_else(|| io::Error::other("time is too far in the future"))
+}
+
+fn next_local_match(
+    now: libc::time_t,
+    hour: u32,
+    minute: u32,
+    to_local: impl Fn(libc::time_t) -> io::Result<libc::tm>,
+) -> io::Result<(libc::time_t, u32)> {
+    // Walk forward in elapsed time so repeated local minutes are visited in
+    // order and skipped minutes are never chosen. Allow for a skipped date.
+    let mut delay = 1;
+    while delay <= 48 * HOUR {
+        let when = add_seconds(now, delay)?;
+        let local = to_local(when)?;
+        if local.tm_hour as u32 % 12 == hour % 12 && local.tm_min as u32 == minute {
+            // A transition can land between minute boundaries. Check the
+            // start of this minute before accepting it as a future match.
+            let start_delay = delay.saturating_sub(local.tm_sec as u32);
+            if start_delay > 0 && local.tm_sec < 60 {
+                let start = add_seconds(now, start_delay)?;
+                if local.tm_sec == 0 {
+                    return Ok((start, start_delay));
+                }
+                let boundary = to_local(start)?;
+                if boundary.tm_hour == local.tm_hour
+                    && boundary.tm_min == local.tm_min
+                    && boundary.tm_sec == 0
+                {
+                    return Ok((start, start_delay));
+                }
+            }
+        }
+        delay += MINUTE.saturating_sub(local.tm_sec as u32).max(1);
+    }
+    Err(io::Error::other("no matching local alarm time"))
 }
 
 fn format_time(time: libc::time_t) -> io::Result<Vec<u8>> {
@@ -162,17 +196,9 @@ fn prompt() -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Forks: the parent reports the alarm and returns, the child does the nagging.
-fn set_alarm(secs: u32) -> io::Result<()> {
-    let started = Instant::now();
-    // Do this before forking, so that an error doesn't leave a child behind.
-    // time_t may have only 32 bits.
-    #[allow(clippy::unnecessary_fallible_conversions)]
-    let when = libc::time_t::try_from(secs)
-        .ok()
-        .and_then(|secs| now().checked_add(secs))
-        .ok_or_else(|| io::Error::other("time is too far in the future"))?;
+fn set_alarm(when: libc::time_t, secs: u32, started: Instant) -> io::Result<()> {
     let when = format_time(when)?;
-    let (parent, mut child) = UnixStream::pair()?;
+    let (mut parent, mut child) = UnixStream::pair()?;
 
     // SAFETY: the process is single-threaded, so the child may carry on
     // running arbitrary code.
@@ -180,8 +206,8 @@ fn set_alarm(secs: u32) -> io::Result<()> {
         -1 => Err(io::Error::last_os_error()),
         0 => {
             drop(parent);
-            // Wait for the parent to finish writing the confirmation.
-            if io::copy(&mut child, &mut io::sink()).is_err() {
+            // EOF means the parent could not confirm the alarm.
+            if child.read_exact(&mut [0]).is_err() {
                 exit(0);
             }
             drop(child);
@@ -198,8 +224,20 @@ fn set_alarm(secs: u32) -> io::Result<()> {
             message.extend(when);
             message.extend(format!(". (pid {pid})\n").bytes());
             let mut stdout = io::stdout().lock();
-            let result = stdout.write_all(&message).and_then(|()| stdout.flush());
+            let result = stdout
+                .write_all(&message)
+                .and_then(|()| stdout.flush())
+                .and_then(|()| parent.write_all(&[1]));
             drop(parent);
+            if result.is_err() {
+                // EOF releases the child. Reap it before returning the error.
+                // SAFETY: pid is our child and a null status pointer is valid.
+                while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } == -1 {
+                    if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                        break;
+                    }
+                }
+            }
             result
         }
     }
@@ -245,14 +283,9 @@ fn run() -> io::Result<()> {
         usage()
     };
 
-    let tm = local_time(now())?;
-    // A leap second (tm_sec == 60) counts as :59 so the wait can't underflow.
-    let secs = leave_time.seconds_from(
-        tm.tm_hour as u32,
-        tm.tm_min as u32,
-        tm.tm_sec.min(59) as u32,
-    );
-    set_alarm(secs)
+    let started = Instant::now();
+    let (when, secs) = leave_time.resolve(now())?;
+    set_alarm(when, secs, started)
 }
 
 fn main() {
@@ -303,23 +336,54 @@ mod tests {
         }
     }
 
+    // Convert a synthetic epoch to a clock with an optional offset change.
+    fn clock_at(time: libc::time_t, offset: i32) -> io::Result<libc::tm> {
+        let local = (i128::from(time) + i128::from(offset)).rem_euclid(24 * i128::from(HOUR));
+        // SAFETY: Zero initializes the scalar fields and the optional zone pointer.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_hour = (local / 3600) as i32;
+        tm.tm_min = (local / 60 % 60) as i32;
+        tm.tm_sec = (local % 60) as i32;
+        Ok(tm)
+    }
+
     #[test]
     fn waits_until_next_match_on_12_hour_clock() {
-        assert_eq!(at(17, 30).seconds_from(17, 0, 0), 30 * MINUTE);
-        assert_eq!(at(5, 30).seconds_from(17, 0, 0), 30 * MINUTE);
-        assert_eq!(at(17, 30).seconds_from(5, 0, 0), 30 * MINUTE);
-        // Across noon and midnight.
-        assert_eq!(at(1, 15).seconds_from(11, 45, 0), 90 * MINUTE);
-        assert_eq!(at(0, 0).seconds_from(23, 59, 0), MINUTE);
-        // The current minute counts as past.
-        assert_eq!(at(9, 0).seconds_from(9, 0, 0), 12 * HOUR);
-        // Current seconds are dropped.
-        assert_eq!(at(9, 1).seconds_from(9, 0, 59), 1);
+        for (now, hour, minute, expected) in [
+            (17 * HOUR, 17, 30, 30 * MINUTE),
+            (17 * HOUR, 5, 30, 30 * MINUTE),
+            (5 * HOUR, 17, 30, 30 * MINUTE),
+            (11 * HOUR + 45 * MINUTE, 1, 15, 90 * MINUTE),
+            (24 * HOUR - MINUTE, 0, 0, MINUTE),
+            (9 * HOUR, 9, 0, 12 * HOUR),
+            (9 * HOUR + 59, 9, 1, 1),
+        ] {
+            let now = add_seconds(0, now).unwrap();
+            let (when, delay) =
+                next_local_match(now, hour, minute, |time| clock_at(time, 0)).unwrap();
+            assert_eq!(when, add_seconds(now, expected).unwrap());
+            assert_eq!(delay, expected);
+        }
+    }
+
+    #[test]
+    fn resolves_skipped_and_repeated_local_minutes() {
+        let spring = |time| clock_at(time, if time >= 7200 { 3600 } else { 0 });
+        assert_eq!(next_local_match(5400, 3, 30, spring).unwrap(), (9000, 3600));
+        assert_eq!(
+            next_local_match(5400, 2, 30, spring).unwrap(),
+            (48600, 43200)
+        );
+
+        let fall = |time| clock_at(time, if time >= 7200 { -3600 } else { 0 });
+        assert_eq!(next_local_match(1800, 2, 30, fall).unwrap(), (12600, 10800));
+        assert_eq!(next_local_match(1800, 1, 30, fall).unwrap(), (5400, 3600));
+        assert_eq!(next_local_match(5400, 1, 30, fall).unwrap(), (9000, 3600));
     }
 
     #[test]
     fn relative_wait_ignores_the_clock() {
-        assert_eq!(LeaveTime::In(600).seconds_from(13, 37, 42), 600);
+        assert_eq!(LeaveTime::In(600).resolve(1800).unwrap(), (2400, 600));
     }
 
     #[test]
