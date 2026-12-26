@@ -40,9 +40,10 @@
 use std::ffi::CStr;
 use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::process::exit;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MINUTE: u32 = 60;
 const HOUR: u32 = 60 * MINUTE;
@@ -162,6 +163,7 @@ fn prompt() -> io::Result<Option<Vec<u8>>> {
 
 /// Forks: the parent reports the alarm and returns, the child does the nagging.
 fn set_alarm(secs: u32) -> io::Result<()> {
+    let started = Instant::now();
     // Do this before forking, so that an error doesn't leave a child behind.
     // time_t may have only 32 bits.
     #[allow(clippy::unnecessary_fallible_conversions)]
@@ -170,47 +172,54 @@ fn set_alarm(secs: u32) -> io::Result<()> {
         .and_then(|secs| now().checked_add(secs))
         .ok_or_else(|| io::Error::other("time is too far in the future"))?;
     let when = format_time(when)?;
+    let (parent, mut child) = UnixStream::pair()?;
 
     // SAFETY: the process is single-threaded, so the child may carry on
     // running arbitrary code.
     match unsafe { libc::fork() } {
         -1 => Err(io::Error::last_os_error()),
         0 => {
+            drop(parent);
+            // Wait for the parent to finish writing the confirmation.
+            if io::copy(&mut child, &mut io::sink()).is_err() {
+                exit(0);
+            }
+            drop(child);
             // An error means we've lost the terminal, so just go away.
-            let _ = nag(secs);
+            let wait_until = |offset| {
+                sleep(Duration::from_secs(offset).saturating_sub(started.elapsed()));
+            };
+            let _ = nag(secs, wait_until, io::stdout());
             exit(0);
         }
         pid => {
+            drop(child);
             let mut message = b"Alarm set for ".to_vec();
             message.extend(when);
             message.extend(format!(". (pid {pid})\n").bytes());
-            io::stdout().write_all(&message)
+            let mut stdout = io::stdout().lock();
+            let result = stdout.write_all(&message).and_then(|()| stdout.flush());
+            drop(parent);
+            result
         }
     }
 }
 
-fn nag(mut secs: u32) -> io::Result<()> {
-    let wait = |secs: u32| sleep(Duration::from_secs(secs.into()));
-    let mut stdout = io::stdout();
-
-    wait(2); // let parent print set message
-    if secs >= 2 {
-        secs -= 2;
-    }
+fn nag(secs: u32, mut wait_until: impl FnMut(u64), mut stdout: impl Write) -> io::Result<()> {
+    let due = u64::from(secs);
 
     if secs >= FIVE_MINUTES {
-        wait(secs - FIVE_MINUTES);
+        wait_until(due - u64::from(FIVE_MINUTES));
         stdout.write_all(b"\x07\x07You have to leave in 5 minutes.\n")?;
-        secs = FIVE_MINUTES;
     }
 
     if secs >= MINUTE {
-        wait(secs - MINUTE);
+        wait_until(due - u64::from(MINUTE));
         stdout.write_all(b"\x07\x07Just one more minute!\n")?;
     }
 
-    for _ in 0..10 {
-        wait(MINUTE);
+    for minute in 0..10 {
+        wait_until(due + minute * u64::from(MINUTE));
         stdout.write_all(b"\x07\x07Time to leave!\n")?;
     }
 
@@ -311,5 +320,34 @@ mod tests {
     #[test]
     fn relative_wait_ignores_the_clock() {
         assert_eq!(LeaveTime::In(600).seconds_from(13, 37, 42), 600);
+    }
+
+    #[test]
+    fn schedules_warnings_and_reminders_at_their_deadlines() {
+        for (delay, warning_times, warnings) in [
+            (0, &[][..], ""),
+            (1, &[][..], ""),
+            (59, &[][..], ""),
+            (60, &[0][..], "\x07\x07Just one more minute!\n"),
+            (299, &[239][..], "\x07\x07Just one more minute!\n"),
+            (
+                300,
+                &[0, 240][..],
+                "\x07\x07You have to leave in 5 minutes.\n\x07\x07Just one more minute!\n",
+            ),
+        ] {
+            let mut times = Vec::new();
+            let mut output = Vec::new();
+            nag(delay, |time| times.push(time), &mut output).unwrap();
+
+            let mut expected_times = warning_times.to_vec();
+            expected_times.extend((0..10).map(|minute| u64::from(delay) + minute * 60));
+            assert_eq!(times, expected_times, "delay {delay}");
+
+            let mut expected_output = warnings.to_owned();
+            expected_output.push_str(&"\x07\x07Time to leave!\n".repeat(10));
+            expected_output.push_str("\x07\x07That was the last time I'll tell you.  Bye.\n");
+            assert_eq!(output, expected_output.as_bytes(), "delay {delay}");
+        }
     }
 }
