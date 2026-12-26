@@ -60,8 +60,10 @@ is a time in
 hours (on a 12 or 24 hour clock), and
 .Ar mm
 are minutes.
-All times are converted to a 12 hour clock, and assumed to
-be in the next 12 hours.
+All times are converted to a 12 hour clock.
+The alarm uses the next occurrence of that local time.
+If a clock change skips the requested time, the alarm uses the next
+occurrence that exists.
 .It Cm \&+
 If the time is preceded by
 .Sq Cm \&+ ,

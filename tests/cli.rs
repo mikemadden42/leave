@@ -1,7 +1,10 @@
 //! Runs the real program, to cover what depends on the platform.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 fn leave(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_leave"));
@@ -37,6 +40,28 @@ fn sets_an_alarm_in_the_background() {
     assert_eq!(fields[3].len(), "21:36:49".len(), "{date}");
     assert_eq!(fields[4], "UTC", "{date}");
     assert!(fields[5].parse::<u32>().is_ok(), "{date}");
+}
+
+#[test]
+fn failed_confirmation_does_not_leave_an_alarm_running() {
+    let (stdout, closed) = UnixStream::pair().unwrap();
+    drop(closed);
+    let (mut errors, stderr) = UnixStream::pair().unwrap();
+    errors
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let status = leave(&["+0100"])
+        .stdout(OwnedFd::from(stdout))
+        .stderr(OwnedFd::from(stderr))
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+
+    // EOF requires the background child to have closed its inherited stderr.
+    let mut message = String::new();
+    errors.read_to_string(&mut message).unwrap();
+    assert!(message.starts_with("leave: "), "{message:?}");
 }
 
 #[test]
