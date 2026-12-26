@@ -12,9 +12,12 @@ fn leave(args: &[&str]) -> Command {
     command
 }
 
-#[test]
-fn sets_an_alarm_in_the_background() {
-    let mut parent = leave(&["+0130"]).stdout(Stdio::piped()).spawn().unwrap();
+fn alarm_confirmation(tz: &str) -> String {
+    let mut parent = leave(&["+0130"])
+        .env("TZ", tz)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
 
     // Read just one line: the background process keeps the pipe open.
     let mut line = String::new();
@@ -32,7 +35,12 @@ fn sets_an_alarm_in_the_background() {
     // SAFETY: kill() has no memory-safety requirements. This also checks that
     // the background process exists.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    message.to_owned()
+}
 
+#[test]
+fn sets_an_alarm_in_the_background() {
+    let message = alarm_confirmation("UTC0");
     // Such as "Fri Dec 25 21:36:49 UTC 2026".
     let date = message.strip_prefix("Alarm set for ").unwrap();
     let fields: Vec<&str> = date.split_whitespace().collect();
@@ -40,6 +48,16 @@ fn sets_an_alarm_in_the_background() {
     assert_eq!(fields[3].len(), "21:36:49".len(), "{date}");
     assert_eq!(fields[4], "UTC", "{date}");
     assert!(fields[5].parse::<u32>().is_ok(), "{date}");
+}
+
+// macOS preserves long POSIX TZ abbreviations in the formatted date.
+#[cfg(target_os = "macos")]
+#[test]
+fn confirms_alarm_with_long_time_zone_name() {
+    let zone = "A".repeat(120);
+    let message = alarm_confirmation(&format!("<{zone}>0"));
+    let date = message.strip_prefix("Alarm set for ").unwrap();
+    assert_eq!(date.split_whitespace().nth(4), Some(zone.as_str()));
 }
 
 #[test]

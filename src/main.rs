@@ -166,19 +166,30 @@ fn next_local_match(
 }
 
 fn format_time(time: libc::time_t) -> io::Result<Vec<u8>> {
+    const MAX_BUFFER_SIZE: usize = 1024 * 1024;
     let tm = local_time(time)?;
-    let mut buf = [0u8; 80];
-    // SAFETY: the pointer and length describe `buf`, the format is
-    // NUL-terminated, and `tm` came from localtime().
-    let len = unsafe {
-        libc::strftime(
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            DATE_FORMAT.as_ptr(),
-            &tm,
-        )
-    };
-    Ok(buf[..len].to_vec())
+    let mut buf = vec![0u8; 128];
+    loop {
+        // SAFETY: the pointer and length describe `buf`, the format is
+        // NUL-terminated, and `tm` came from localtime().
+        let len = unsafe {
+            libc::strftime(
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                DATE_FORMAT.as_ptr(),
+                &tm,
+            )
+        };
+        if len != 0 {
+            buf.truncate(len);
+            return Ok(buf);
+        }
+        // The format includes literal spaces, so a valid date is never empty.
+        if buf.len() == MAX_BUFFER_SIZE {
+            return Err(io::Error::other("could not format the alarm time"));
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
 }
 
 /// Prompts for a time. `None` means the user just hit return (or EOF).
