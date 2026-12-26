@@ -1,0 +1,63 @@
+//! Runs the real program, to cover what depends on the platform.
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+fn leave(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_leave"));
+    command.args(args).env("LC_ALL", "C").env("TZ", "UTC0");
+    command
+}
+
+#[test]
+fn sets_an_alarm_in_the_background() {
+    let mut parent = leave(&["+0130"]).stdout(Stdio::piped()).spawn().unwrap();
+
+    // Read just one line: the background process keeps the pipe open.
+    let mut line = String::new();
+    BufReader::new(parent.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(parent.wait().unwrap().success());
+
+    let (message, pid) = line
+        .strip_suffix(")\n")
+        .and_then(|line| line.split_once(". (pid "))
+        .unwrap_or_else(|| panic!("unexpected output: {line:?}"));
+    let pid: libc::pid_t = pid.parse().unwrap();
+    assert!(pid > 0);
+    // SAFETY: kill() has no memory-safety requirements. This also checks that
+    // the background process exists.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+
+    // Such as "Fri Dec 25 21:36:49 UTC 2026".
+    let date = message.strip_prefix("Alarm set for ").unwrap();
+    let fields: Vec<&str> = date.split_whitespace().collect();
+    assert_eq!(fields.len(), 6, "{date}");
+    assert_eq!(fields[3].len(), "21:36:49".len(), "{date}");
+    assert_eq!(fields[4], "UTC", "{date}");
+    assert!(fields[5].parse::<u32>().is_ok(), "{date}");
+}
+
+#[test]
+fn rejects_bad_arguments() {
+    for args in [&["2400"][..], &["abc"], &["+0060"], &["1", "2"]] {
+        let output = leave(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(output.stdout, b"", "{args:?}");
+        assert_eq!(output.stderr, b"usage: leave [[+]hhmm]\n", "{args:?}");
+    }
+}
+
+#[test]
+fn empty_reply_cancels() {
+    let mut child = leave(&[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"When do you have to leave? ");
+}

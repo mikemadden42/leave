@@ -22,3 +22,8 @@ cargo install --path .
 ```
 
 The man page is `leave.1` (`man ./leave.1`).
+
+## Testing
+
+`cargo test` runs all the tests. CI runs them on macOS (Intel and Apple silicon)
+and Linux (x86-64, ARM64, and 32-bit x86 and ARM).

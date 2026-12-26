@@ -162,6 +162,15 @@ fn prompt() -> io::Result<Option<Vec<u8>>> {
 
 /// Forks: the parent reports the alarm and returns, the child does the nagging.
 fn set_alarm(secs: u32) -> io::Result<()> {
+    // Do this before forking, so that an error doesn't leave a child behind.
+    // time_t may have only 32 bits.
+    #[allow(clippy::unnecessary_fallible_conversions)]
+    let when = libc::time_t::try_from(secs)
+        .ok()
+        .and_then(|secs| now().checked_add(secs))
+        .ok_or_else(|| io::Error::other("time is too far in the future"))?;
+    let when = format_time(when)?;
+
     // SAFETY: the process is single-threaded, so the child may carry on
     // running arbitrary code.
     match unsafe { libc::fork() } {
@@ -173,7 +182,7 @@ fn set_alarm(secs: u32) -> io::Result<()> {
         }
         pid => {
             let mut message = b"Alarm set for ".to_vec();
-            message.extend(format_time(now() + libc::time_t::from(secs))?);
+            message.extend(when);
             message.extend(format!(". (pid {pid})\n").bytes());
             io::stdout().write_all(&message)
         }
